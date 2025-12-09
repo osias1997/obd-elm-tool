@@ -13,8 +13,10 @@ from serial.tools import list_ports
 
 from core.elm import ELM327UDS
 from core.general_scan import scan_ecus_generic
-from core.utils import decode_ascii_from_hex
-from brands.vag import ECUS, DEFAULT_CODING_DID, run_ecu_info
+from brands.vag import ECUS as VAG_ECUS, DEFAULT_CODING_DID, run_ecu_info as vag_run_ecu_info
+from brands.psa import ECUS as PSA_ECUS, run_ecu_info as psa_run_ecu_info
+from brands.renault import ECUS as RENAULT_ECUS, run_ecu_info as renault_run_ecu_info
+
 
 
 class QtLogHandler(logging.Handler):
@@ -33,7 +35,7 @@ class MainWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("OBD-ELM Tool – Multi Brand Diagnostic Suite")
-        self.resize(980, 720)
+        self.resize(1000, 750)
 
         self.elm: ELM327UDS | None = None
 
@@ -50,7 +52,7 @@ class MainWindow(QMainWindow):
         top.addWidget(QLabel("Serial Port:"))
         self.port_combo = QComboBox()
         self.port_combo.setEditable(True)  # allow manual typing (e.g. COM7)
-        self.port_combo.setMinimumWidth(120)
+        self.port_combo.setMinimumWidth(150)
         top.addWidget(self.port_combo)
 
         self.refresh_ports_btn = QPushButton("Refresh Ports")
@@ -62,7 +64,7 @@ class MainWindow(QMainWindow):
         # --- Brand / Script ---
         top.addWidget(QLabel("Brand:"))
         self.brand_combo = QComboBox()
-        self.brand_combo.addItems(["General", "VAG"])
+        self.brand_combo.addItems(["General", "VAG","PSA", "Renault"])
         top.addWidget(self.brand_combo)
 
         top.addWidget(QLabel("Script:"))
@@ -81,10 +83,51 @@ class MainWindow(QMainWindow):
         main_layout.addLayout(top)
 
         # ----------------------------------------------------------------------
+        # GENERAL CUSTOM SCAN CONTROLS (shown only for "ECU Scan (Custom)")
+        # ----------------------------------------------------------------------
+        custom = QHBoxLayout()
+
+        self.custom_proto_label = QLabel("Protocol:")
+        custom.addWidget(self.custom_proto_label)
+        self.custom_proto_combo = QComboBox()
+        self.custom_proto_combo.addItems(["CAN 11-bit", "CAN 29-bit"])
+        custom.addWidget(self.custom_proto_combo)
+
+        self.custom_start_label = QLabel("Start ID:")
+        custom.addWidget(self.custom_start_label)
+        self.custom_start_edit = QLineEdit("0x700")
+        self.custom_start_edit.setMaximumWidth(80)
+        custom.addWidget(self.custom_start_edit)
+
+        self.custom_end_label = QLabel("End ID:")
+        custom.addWidget(self.custom_end_label)
+        self.custom_end_edit = QLineEdit("0x7FF")
+        self.custom_end_edit.setMaximumWidth(80)
+        custom.addWidget(self.custom_end_edit)
+
+        self.custom_cmd_label = QLabel("UDS Cmd:")
+        custom.addWidget(self.custom_cmd_label)
+        self.custom_cmd_edit = QLineEdit("3E00")
+        self.custom_cmd_edit.setMaximumWidth(80)
+        custom.addWidget(self.custom_cmd_edit)
+
+        custom.addStretch(1)
+        main_layout.addLayout(custom)
+
+        # We will hide/show these depending on the selected script
+        self._custom_widgets = [
+            self.custom_proto_label, self.custom_proto_combo,
+            self.custom_start_label, self.custom_start_edit,
+            self.custom_end_label, self.custom_end_edit,
+            self.custom_cmd_label, self.custom_cmd_edit,
+        ]
+
+        # ----------------------------------------------------------------------
         # ECU SELECTION (for VAG only)
         # ----------------------------------------------------------------------
         ecu_line = QHBoxLayout()
-        ecu_line.addWidget(QLabel("ECU:"))
+        self.ecu_label = QLabel("ECU:")
+        ecu_line.addWidget(self.ecu_label)
         self.ecu_combo = QComboBox()
         ecu_line.addWidget(self.ecu_combo)
         main_layout.addLayout(ecu_line)
@@ -136,19 +179,27 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.log)
 
         # ----------------------------------------------------------------------
-        # ELM STATUS BAR (simple label at bottom)
+        # FOOTER BAR: ELM STATUS + Signature
         # ----------------------------------------------------------------------
-        status_line = QHBoxLayout()
-        status_line.addWidget(QLabel("ELM Status:"))
+        footer = QHBoxLayout()
+
+        footer.addWidget(QLabel("ELM Status:"))
         self.elm_status_label = QLabel("Unknown")
-        status_line.addWidget(self.elm_status_label)
-        status_line.addStretch(1)
-        main_layout.addLayout(status_line)
+        footer.addWidget(self.elm_status_label)
+
+        footer.addStretch(1)
+
+        self.signature_label = QLabel("Developed by Osias A.")
+        self.signature_label.setStyleSheet("font-size: 11px; color: #888;")
+        footer.addWidget(self.signature_label)
+
+        main_layout.addLayout(footer)
 
         # ----------------------------------------------------------------------
         # SIGNALS
         # ----------------------------------------------------------------------
         self.brand_combo.currentTextChanged.connect(self.on_brand_change)
+        self.script_combo.currentTextChanged.connect(self.on_script_change)
         self.run_btn.clicked.connect(self.on_run)
         self.theme_combo.currentTextChanged.connect(self.on_theme_change)
         self.refresh_ports_btn.clicked.connect(self.refresh_ports)
@@ -175,9 +226,17 @@ class MainWindow(QMainWindow):
     def error(self, msg: str):
         QMessageBox.critical(self, "Error", msg)
 
+    def _set_elm_status(self, text: str):
+        self.elm_status_label.setText(text)
+
     def get_selected_port(self) -> str:
         """Get currently selected / typed serial port string."""
-        return self.port_combo.currentText().strip()
+        current_text = self.port_combo.currentText().strip()
+        idx = self.port_combo.currentIndex()
+        user_port = self.port_combo.itemData(idx)
+        if isinstance(user_port, str) and user_port:
+            return user_port
+        return current_text
 
     # --------------------------------------------------------------------------
     # Theme handling
@@ -194,14 +253,14 @@ class MainWindow(QMainWindow):
     def apply_light_theme(self):
         app = QApplication.instance()
         if app:
-            app.setStyleSheet("")  # default OS style
+            app.setStyleSheet("")
+        self.signature_label.setStyleSheet("color: #444444; font-size: 11px;")
 
     def apply_dark_theme(self):
         app = QApplication.instance()
         if not app:
             return
 
-        # Simple dark stylesheet (can be tuned later)
         dark_qss = """
         QWidget {
             background-color: #232629;
@@ -242,6 +301,7 @@ class MainWindow(QMainWindow):
         }
         """
         app.setStyleSheet(dark_qss)
+        self.signature_label.setStyleSheet("color: #BBBBBB; font-size: 11px;")
 
     # --------------------------------------------------------------------------
     # Port handling / ELM status
@@ -255,28 +315,17 @@ class MainWindow(QMainWindow):
             self.add_log("No serial ports detected. Plug the ELM USB and click 'Refresh Ports'.")
         else:
             for p in ports:
-                # Example: "COM3 (USB-SERIAL CH340)"
                 label = f"{p.device} ({p.description})"
                 self.port_combo.addItem(label, userData=p.device)
-            # Select first port by default
             self.port_combo.setCurrentIndex(0)
             self.add_log(f"Detected {len(ports)} serial port(s).")
-
-    def _set_elm_status(self, text: str):
-        self.elm_status_label.setText(text)
 
     def on_test_elm(self):
         """
         Try to open the selected port, send ATZ and ATI,
         and report whether the ELM responds.
         """
-        # Determine actual port string:
-        current_text = self.port_combo.currentText().strip()
-        # If user selected an entry with "COMx (desc)", use its userData if available
-        idx = self.port_combo.currentIndex()
-        user_port = self.port_combo.itemData(idx)
-        port = user_port if isinstance(user_port, str) and user_port else current_text
-
+        port = self.get_selected_port()
         if not port:
             return self.error("Select or enter a serial port before testing ELM.")
 
@@ -289,11 +338,9 @@ class MainWindow(QMainWindow):
             test_elm.open()
             self.add_log("Serial port opened OK.")
 
-            # Send ATZ (reset)
             lines_z = test_elm.send_at("Z", timeout=3.0)
             self.add_log(f"ATZ -> {lines_z}")
 
-            # Send ATI (identify interface)
             lines_i = test_elm.send_at("I", timeout=3.0)
             self.add_log(f"ATI -> {lines_i}")
 
@@ -315,33 +362,57 @@ class MainWindow(QMainWindow):
                 pass
 
     # --------------------------------------------------------------------------
-    # Brand Switching
+    # Brand / Script Switching
     # --------------------------------------------------------------------------
-    def on_brand_change(self, brand):
+    def on_brand_change(self, brand: str):
         self.script_combo.clear()
 
         if brand == "General":
             self.script_combo.addItem("ECU Scan (Generic 11-bit 0x700-0x7FF)")
+            self.script_combo.addItem("ECU Scan (Custom)")
+            # ECU selector is not used in General brand
+            self.ecu_label.setVisible(False)
             self.ecu_combo.setVisible(False)
 
         elif brand == "VAG":
             self.script_combo.addItem("ECU Info (VIN/PN/SW/Coding)")
+            self.ecu_label.setVisible(True)
             self.ecu_combo.setVisible(True)
             self.ecu_combo.clear()
-            self.ecu_combo.addItems(sorted(ECUS.keys()))
+            self.ecu_combo.addItems(sorted(VAG_ECUS.keys()))
 
+        elif brand == "PSA":
+            self.script_combo.addItem("ECU Info (VIN/PN/SW)")
+            self.ecu_label.setVisible(True)
+            self.ecu_combo.setVisible(True)
+            self.ecu_combo.clear()
+            self.ecu_combo.addItems(sorted(PSA_ECUS.keys()))
+
+        elif brand == "Renault":
+            self.script_combo.addItem("ECU Info (VIN/PN/SW)")
+            self.ecu_label.setVisible(True)
+            self.ecu_combo.setVisible(True)
+            self.ecu_combo.clear()
+            self.ecu_combo.addItems(sorted(RENAULT_ECUS.keys()))
+
+        self.on_script_change(self.script_combo.currentText())
         self.add_log(f"Brand switched to: {brand}")
+
+
+    def on_script_change(self, script: str):
+        # Show custom scan widgets only for "ECU Scan (Custom)" in General brand
+        show_custom = (
+            self.brand_combo.currentText() == "General"
+            and script.startswith("ECU Scan (Custom)")
+        )
+        for w in self._custom_widgets:
+            w.setVisible(show_custom)
 
     # --------------------------------------------------------------------------
     # RUN SCRIPTS BASED ON BRAND
     # --------------------------------------------------------------------------
     def on_run(self):
-        # Determine actual port string:
-        current_text = self.port_combo.currentText().strip()
-        idx = self.port_combo.currentIndex()
-        user_port = self.port_combo.itemData(idx)
-        port = user_port if isinstance(user_port, str) and user_port else current_text
-
+        port = self.get_selected_port()
         if not port:
             return self.error("Enter or select a serial port (e.g. COM3).")
 
@@ -365,34 +436,79 @@ class MainWindow(QMainWindow):
             self.run_general(script)
         elif brand == "VAG":
             self.run_vag(script)
+        elif brand == "PSA":
+            self.run_psa(script)
+        elif brand == "Renault":
+            self.run_renault(script)
+
 
     # --------------------------------------------------------------------------
     # GENERAL BRAND
     # --------------------------------------------------------------------------
-    def run_general(self, script):
-        if script.startswith("ECU Scan"):
-            self.add_log("Starting generic ECU scan…")
+    def run_general(self, script: str):
+        if script.startswith("ECU Scan (Generic"):
+            self.add_log("Starting generic ECU scan (11-bit, 0x700–0x7FF)…")
             results = scan_ecus_generic(
                 self.elm,
                 0x700,
                 0x7FF,
                 "3E00",
-                log_func=self.add_log
+                log_func=self.add_log,
+                is_29bit=False,
             )
-            self.add_log("--- ECU SCAN RESULTS ---")
-            if not results:
-                self.add_log("No ECUs responded.")
-            else:
-                for idx, (res, reqs) in enumerate(results.items(), 1):
-                    self.add_log(
-                        f"{idx}. Resp ID 0x{res:03X} → Req: {', '.join(hex(r) for r in reqs)}"
-                    )
-            self.add_log("--- END SCAN ---")
+            self._print_scan_results(results)
+
+        elif script.startswith("ECU Scan (Custom"):
+            # Parse user parameters
+            proto_text = self.custom_proto_combo.currentText()
+            is_29bit = "29" in proto_text
+
+            def parse_id(txt: str) -> int:
+                txt = txt.strip()
+                if txt.lower().startswith("0x"):
+                    return int(txt, 16)
+                return int(txt, 10)
+
+            try:
+                start_id = parse_id(self.custom_start_edit.text())
+                end_id = parse_id(self.custom_end_edit.text())
+            except ValueError:
+                return self.error("Invalid Start/End ID. Use hex (0x7E0) or decimal.")
+
+            cmd = self.custom_cmd_edit.text().strip().replace(" ", "")
+            if not cmd:
+                cmd = "3E00"
+
+            self.add_log(
+                f"Starting custom ECU scan ({'29-bit' if is_29bit else '11-bit'}) "
+                f"from 0x{start_id:X} to 0x{end_id:X} with cmd {cmd}…"
+            )
+
+            results = scan_ecus_generic(
+                self.elm,
+                start_id,
+                end_id,
+                cmd,
+                log_func=self.add_log,
+                is_29bit=is_29bit,
+            )
+            self._print_scan_results(results)
+
+    def _print_scan_results(self, results):
+        self.add_log("--- ECU SCAN RESULTS ---")
+        if not results:
+            self.add_log("No ECUs responded.")
+        else:
+            for idx, (res, reqs) in enumerate(results.items(), 1):
+                self.add_log(
+                    f"{idx}. Resp ID 0x{res:X} → Req: {', '.join(hex(r) for r in reqs)}"
+                )
+        self.add_log("--- END SCAN ---")
 
     # --------------------------------------------------------------------------
     # VAG BRAND
     # --------------------------------------------------------------------------
-    def run_vag(self, script):
+    def run_vag(self, script: str):
         ecu = self.ecu_combo.currentText()
         if not ecu:
             return self.error("Select an ECU.")
@@ -411,3 +527,52 @@ class MainWindow(QMainWindow):
         self.coding_txt.setText(info["coding_txt"])
 
         self.add_log("VAG ECU Info Complete.")
+    
+        # --------------------------------------------------------------------------
+    # PSA BRAND
+    # --------------------------------------------------------------------------
+    def run_psa(self, script: str):
+        ecu = self.ecu_combo.currentText()
+        if not ecu:
+            return self.error("Select a PSA ECU.")
+
+        self.add_log(f"Running PSA ECU Info on: {ecu}")
+
+        try:
+            info = psa_run_ecu_info(self.elm, ecu, log_func=self.add_log)
+        except Exception as e:
+            return self.error(f"PSA ECU Info error: {e}")
+
+        self.vin.setText(info["vin"])
+        self.part.setText(info["part"])
+        self.sw.setText(info["swv"])
+        # PSA coding not implemented yet
+        self.coding_hex.setText(info.get("coding_hex", "(n/a)"))
+        self.coding_txt.setText(info.get("coding_txt", "(n/a)"))
+
+        self.add_log("PSA ECU Info Complete.")
+
+    # --------------------------------------------------------------------------
+    # RENAULT BRAND
+    # --------------------------------------------------------------------------
+    def run_renault(self, script: str):
+        ecu = self.ecu_combo.currentText()
+        if not ecu:
+            return self.error("Select a Renault ECU.")
+
+        self.add_log(f"Running Renault ECU Info on: {ecu}")
+
+        try:
+            info = renault_run_ecu_info(self.elm, ecu, log_func=self.add_log)
+        except Exception as e:
+            return self.error(f"Renault ECU Info error: {e}")
+
+        self.vin.setText(info["vin"])
+        self.part.setText(info["part"])
+        self.sw.setText(info["swv"])
+        # Renault coding not implemented yet
+        self.coding_hex.setText(info.get("coding_hex", "(n/a)"))
+        self.coding_txt.setText(info.get("coding_txt", "(n/a)"))
+
+        self.add_log("Renault ECU Info Complete.")
+
